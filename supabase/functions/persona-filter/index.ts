@@ -1,6 +1,7 @@
 /**
- * Umbrella OS - Persona Filter Edge Function
- * Transforms neutral content into alias-specific creative using Groq API
+ * Umbrella OS - Persona Filter Edge Function (Multi-Provider)
+ * Transforms neutral content into alias-specific creative
+ * Supports: Groq (fast) and Gemini (Google AI)
  */
 
 const corsHeaders = {
@@ -33,6 +34,66 @@ const CONTENT_SPECS: Record<string, { instruction: string; format: string }> = {
   }
 };
 
+// LLM Provider implementations
+async function callGroq(systemPrompt: string, userPrompt: string, apiKey: string): Promise<string> {
+  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'llama-3.3-70b-versatile',
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt }
+      ],
+      temperature: 0.7,
+      max_tokens: 2000,
+    })
+  });
+
+  if (!response.ok) {
+    throw new Error(`Groq API error: ${response.status}`);
+  }
+
+  const data = await response.json();
+  return data.choices?.[0]?.message?.content || '';
+}
+
+async function callGemini(systemPrompt: string, userPrompt: string, apiKey: string): Promise<string> {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: `${systemPrompt}\n\n${userPrompt}` }
+            ]
+          }
+        ],
+        generationConfig: {
+          temperature: 0.7,
+          maxOutputTokens: 2000,
+        }
+      })
+    }
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Gemini API error: ${response.status} - ${errorText}`);
+  }
+
+  const data = await response.json();
+  return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+}
+
 Deno.serve(async (req) => {
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
@@ -40,7 +101,13 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { project_id, alias_id, content_type, generate_all_types } = await req.json();
+    const { 
+      project_id, 
+      alias_id, 
+      content_type, 
+      generate_all_types,
+      provider = 'groq'  // Default to Groq, can be 'groq' or 'gemini'
+    } = await req.json();
 
     // Validate inputs
     if (!project_id || !alias_id) {
@@ -56,12 +123,21 @@ Deno.serve(async (req) => {
 
     // Get environment variables
     const GROQ_API_KEY = Deno.env.get('GROQ_API_KEY');
+    const GEMINI_API_KEY = Deno.env.get('GEMINI_API_KEY');
     const SUPABASE_URL = Deno.env.get('SUPABASE_URL');
     const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
 
-    if (!GROQ_API_KEY) {
+    // Validate provider API key
+    const selectedProvider = provider.toLowerCase();
+    if (selectedProvider === 'groq' && !GROQ_API_KEY) {
       return new Response(
         JSON.stringify({ error: { code: 'CONFIG_ERROR', message: 'GROQ_API_KEY not configured' } }),
+        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+    if (selectedProvider === 'gemini' && !GEMINI_API_KEY) {
+      return new Response(
+        JSON.stringify({ error: { code: 'CONFIG_ERROR', message: 'GEMINI_API_KEY not configured' } }),
         { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -113,7 +189,7 @@ Deno.serve(async (req) => {
       const spec = CONTENT_SPECS[type];
       if (!spec) continue;
 
-      // Construct system prompt
+      // Construct prompts
       const systemPrompt = `You are the official AI copywriter for ${alias.name}.
 
 BRAND IDENTITY:
@@ -130,101 +206,90 @@ ${spec.format}
 
 Do not include any text before or after the JSON. Do not use markdown code blocks.`;
 
-      // Call Groq API
-      const groqResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${GROQ_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: 'llama-3.3-70b-versatile',
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { 
-              role: 'user', 
-              content: `Generate ${type} content for this project:
+      const userPrompt = `Generate ${type} content for this project:
 
 PROJECT TITLE: ${project.title}
 
 CORE CONTENT TO ADAPT:
 ${project.core_content}
 
-Remember: Return ONLY the JSON object, no other text.`
-            }
-          ],
-          temperature: 0.7,
-          max_tokens: 2000,
-        })
-      });
+Remember: Return ONLY the JSON object, no other text.`;
 
-      if (!groqResponse.ok) {
-        const errorText = await groqResponse.text();
-        results.push({ 
-          content_type: type, 
-          status: 'error', 
-          error: `Groq API error: ${groqResponse.status}` 
-        });
-        continue;
-      }
-
-      const groqData = await groqResponse.json();
-      const generatedText = groqData.choices?.[0]?.message?.content || '';
-
-      // Parse JSON response
-      let finalCopy;
       try {
-        // Try to extract JSON from response
-        const jsonMatch = generatedText.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          finalCopy = JSON.parse(jsonMatch[0]);
+        // Call selected LLM provider
+        let generatedText: string;
+        
+        if (selectedProvider === 'gemini') {
+          generatedText = await callGemini(systemPrompt, userPrompt, GEMINI_API_KEY!);
         } else {
-          throw new Error('No JSON found in response');
+          generatedText = await callGroq(systemPrompt, userPrompt, GROQ_API_KEY!);
         }
-      } catch (parseError) {
+
+        // Parse JSON response
+        let finalCopy;
+        try {
+          // Try to extract JSON from response
+          const jsonMatch = generatedText.match(/\{[\s\S]*\}/);
+          if (jsonMatch) {
+            finalCopy = JSON.parse(jsonMatch[0]);
+          } else {
+            throw new Error('No JSON found in response');
+          }
+        } catch (parseError) {
+          results.push({ 
+            content_type: type, 
+            status: 'error', 
+            provider: selectedProvider,
+            error: 'Failed to parse AI response as JSON',
+            raw_response: generatedText.substring(0, 500)
+          });
+          continue;
+        }
+
+        // Save to database
+        const insertResponse = await fetch(
+          `${SUPABASE_URL}/rest/v1/generated_content`,
+          {
+            method: 'POST',
+            headers: {
+              'apikey': SUPABASE_SERVICE_ROLE_KEY!,
+              'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+              'Content-Type': 'application/json',
+              'Prefer': 'return=representation'
+            },
+            body: JSON.stringify({
+              project_id: project_id,
+              alias_id: alias_id,
+              content_type: type,
+              final_copy: finalCopy,
+              is_published: false
+            })
+          }
+        );
+
+        if (insertResponse.ok) {
+          const insertedData = await insertResponse.json();
+          results.push({ 
+            content_type: type, 
+            status: 'success', 
+            provider: selectedProvider,
+            id: insertedData[0]?.id,
+            content: finalCopy
+          });
+        } else {
+          results.push({ 
+            content_type: type, 
+            status: 'error', 
+            provider: selectedProvider,
+            error: 'Failed to save to database' 
+          });
+        }
+      } catch (llmError) {
         results.push({ 
           content_type: type, 
           status: 'error', 
-          error: 'Failed to parse AI response as JSON',
-          raw_response: generatedText.substring(0, 500)
-        });
-        continue;
-      }
-
-      // Save to database
-      const insertResponse = await fetch(
-        `${SUPABASE_URL}/rest/v1/generated_content`,
-        {
-          method: 'POST',
-          headers: {
-            'apikey': SUPABASE_SERVICE_ROLE_KEY!,
-            'Authorization': `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-            'Content-Type': 'application/json',
-            'Prefer': 'return=representation'
-          },
-          body: JSON.stringify({
-            project_id: project_id,
-            alias_id: alias_id,
-            content_type: type,
-            final_copy: finalCopy,
-            is_published: false
-          })
-        }
-      );
-
-      if (insertResponse.ok) {
-        const insertedData = await insertResponse.json();
-        results.push({ 
-          content_type: type, 
-          status: 'success', 
-          id: insertedData[0]?.id,
-          content: finalCopy
-        });
-      } else {
-        results.push({ 
-          content_type: type, 
-          status: 'error', 
-          error: 'Failed to save to database' 
+          provider: selectedProvider,
+          error: llmError.message 
         });
       }
     }
@@ -235,6 +300,7 @@ Remember: Return ONLY the JSON object, no other text.`
         project_id,
         alias_id,
         alias_name: alias.name,
+        provider: selectedProvider,
         results 
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
